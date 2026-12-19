@@ -1,0 +1,748 @@
+
+import streamlit as st
+import spacy
+import re
+import networkx as nx
+import plotly.graph_objects as go
+import pandas as pd
+
+from pypdf import PdfReader
+from docx import Document
+from collections import defaultdict
+
+# =====================================
+# 1. PAGE CONFIGURATION
+# =====================================
+
+st.set_page_config(
+    page_title="DataGhost AI",
+    page_icon="🔐",
+    layout="wide"
+)
+
+st.title("🔐 DataGhost")
+st.subheader("AI Digital Footprint Risk Analyzer")
+
+st.write(
+    "Analyze documents, detect personal information, "
+    "discover hidden connections and visualize privacy risks."
+)
+
+st.divider()
+
+# =====================================
+# 2. LOAD NLP MODEL
+# =====================================
+
+@st.cache_resource
+def load_model():
+    return spacy.load("en_core_web_sm")
+
+try:
+    nlp = load_model()
+except OSError:
+    st.error(
+        "spaCy model missing. Run: "
+        "python -m spacy download en_core_web_sm"
+    )
+    st.stop()
+
+# =====================================
+# 3. EXTRACT DOCUMENT TEXT
+# =====================================
+
+def extract_text(file):
+
+    filename = file.name.lower()
+
+    try:
+
+        if filename.endswith(".txt"):
+
+            return file.getvalue().decode(
+                "utf-8",
+                errors="ignore"
+            )
+
+        elif filename.endswith(".pdf"):
+
+            reader = PdfReader(file)
+
+            return "\n".join(
+                page.extract_text() or ""
+                for page in reader.pages
+            )
+
+        elif filename.endswith(".docx"):
+
+            doc = Document(file)
+
+            return "\n".join(
+                p.text for p in doc.paragraphs
+            )
+
+    except Exception as error:
+
+        st.error(f"Cannot read {file.name}: {error}")
+
+    return ""
+
+# =====================================
+# 4. DETECT PERSONAL INFORMATION
+# =====================================
+
+def detect_pii(text):
+
+    results = []
+
+    patterns = {
+
+        "Email": (
+            r'\b[A-Za-z0-9._%+-]+'
+            r'@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+        ),
+
+        "Phone": (
+            r'(?<!\d)(?:\+91[\s-]?)?'
+            r'[6-9]\d{9}(?!\d)'
+        ),
+
+        "IP Address": (
+            r'\b(?:\d{1,3}\.){3}\d{1,3}\b'
+        )
+    }
+
+    for category, pattern in patterns.items():
+
+        matches = re.findall(pattern, text)
+
+        for value in matches:
+
+            if category == "IP Address":
+
+                if not all(
+                    0 <= int(x) <= 255
+                    for x in value.split(".")
+                ):
+                    continue
+
+            results.append({
+                "type": category,
+                "value": value
+            })
+
+    return results
+
+# =====================================
+# 5. NAMED ENTITY RECOGNITION
+# =====================================
+
+def detect_entities(text):
+
+    doc = nlp(text)
+
+    results = []
+
+    allowed = ["PERSON", "ORG", "GPE", "LOC"]
+
+    for entity in doc.ents:
+
+        if entity.label_ in allowed:
+
+            results.append({
+                "type": entity.label_,
+                "value": entity.text.strip()
+            })
+
+    return results
+
+# =====================================
+# 6. MASK PRIVATE INFORMATION
+# =====================================
+
+def mask_value(value, category):
+
+    if category == "Email":
+
+        parts = value.split("@")
+
+        return parts[0][:2] + "***@" + parts[1]
+
+    elif category == "Phone":
+
+        return "******" + value[-4:]
+
+    elif category == "IP Address":
+
+        return "***.***.***.***"
+
+    return value
+
+# =====================================
+# 7. ANALYZE DOCUMENTS
+# =====================================
+
+def analyze_documents(files):
+
+    results = []
+
+    for file in files:
+
+        text = extract_text(file)
+
+        if not text.strip():
+            continue
+
+        pii = detect_pii(text)
+
+        entities = detect_entities(text)
+
+        results.append({
+
+            "document": file.name,
+
+            "pii": pii,
+
+            "entities": entities
+
+        })
+
+    return results
+
+# =====================================
+# 8. ENTITY LINKING
+# =====================================
+
+def entity_linking(results):
+
+    connections = defaultdict(list)
+
+    for result in results:
+
+        filename = result["document"]
+
+        all_entities = (
+            result["pii"] +
+            result["entities"]
+        )
+
+        for entity in all_entities:
+
+            key = (
+                entity["type"],
+                entity["value"].strip().casefold()
+            )
+
+            if filename not in connections[key]:
+
+                connections[key].append(filename)
+
+    return connections
+
+# =====================================
+# 9. RISK SCORE
+# =====================================
+
+def calculate_risk(results, connections):
+
+    unique_pii = set()
+
+    for result in results:
+
+        for item in result["pii"]:
+
+            unique_pii.add((
+                item["type"],
+                item["value"].casefold()
+            ))
+
+    pii_score = min(len(unique_pii) * 10, 50)
+
+    linking_score = min(
+        sum(
+            1 for docs in connections.values()
+            if len(docs) > 1
+        ) * 10,
+        30
+    )
+
+    document_score = min(len(results) * 5, 20)
+
+    score = min(
+        pii_score + linking_score + document_score,
+        100
+    )
+
+    if score < 30:
+        level = "Low"
+
+    elif score < 60:
+        level = "Medium"
+
+    else:
+        level = "High"
+
+    return score, level
+
+# =====================================
+# 10. PRIVACY GRAPH
+# =====================================
+
+def create_graph(results):
+
+    graph = nx.Graph()
+
+    for result in results:
+
+        filename = result["document"]
+
+        graph.add_node(
+            filename,
+            category="Document"
+        )
+
+        items = (
+            result["pii"] +
+            result["entities"]
+        )
+
+        for item in items:
+
+            category = item["type"]
+
+            value = item["value"]
+
+            entity_id = (
+                category + ":" +
+                value.casefold()
+            )
+
+            if not graph.has_node(entity_id):
+
+                graph.add_node(
+                    entity_id,
+                    category=category
+                )
+
+            graph.add_edge(
+                filename,
+                entity_id
+            )
+
+    if graph.number_of_nodes() == 0:
+        return None
+
+    pos = nx.spring_layout(
+        graph,
+        seed=42
+    )
+
+    edge_x = []
+    edge_y = []
+
+    for source, target in graph.edges():
+
+        x0, y0 = pos[source]
+        x1, y1 = pos[target]
+
+        edge_x += [x0, x1, None]
+        edge_y += [y0, y1, None]
+
+    edge_trace = go.Scatter(
+
+        x=edge_x,
+        y=edge_y,
+
+        mode="lines",
+
+        line=dict(
+            width=1,
+            color="#888888"
+        ),
+
+        hoverinfo="none"
+
+    )
+
+    node_x = []
+    node_y = []
+    labels = []
+    colors = []
+    hover = []
+
+    color_map = {
+
+        "Document": "#3498DB",
+        "Email": "#E74C3C",
+        "Phone": "#F39C12",
+        "IP Address": "#9B59B6",
+        "PERSON": "#2ECC71",
+        "ORG": "#1ABC9C",
+        "GPE": "#E67E22",
+        "LOC": "#E67E22"
+
+    }
+
+    for node in graph.nodes():
+
+        x, y = pos[node]
+
+        category = graph.nodes[node]["category"]
+
+        node_x.append(x)
+        node_y.append(y)
+
+        if category == "Document":
+
+            labels.append(node[:18])
+            hover.append("Document: " + node)
+
+        else:
+
+            value = node.split(":", 1)[1]
+
+            labels.append(value[:18])
+
+            hover.append(
+                category + ": " +
+                mask_value(value, category)
+            )
+
+        colors.append(
+            color_map.get(category, "#AAAAAA")
+        )
+
+    node_trace = go.Scatter(
+
+        x=node_x,
+        y=node_y,
+
+        mode="markers+text",
+
+        text=labels,
+
+        textposition="top center",
+
+        hovertext=hover,
+
+        hoverinfo="text",
+
+        marker=dict(
+            size=22,
+            color=colors,
+            line=dict(
+                width=1,
+                color="white"
+            )
+        )
+
+    )
+
+    fig = go.Figure(
+        data=[edge_trace, node_trace]
+    )
+
+    fig.update_layout(
+
+        title="DataGhost Privacy Exposure Graph",
+
+        height=600,
+
+        showlegend=False,
+
+        paper_bgcolor="#101827",
+
+        plot_bgcolor="#101827",
+
+        font=dict(color="white"),
+
+        xaxis=dict(visible=False),
+
+        yaxis=dict(visible=False)
+
+    )
+
+    return fig
+
+# =====================================
+# 11. DOCUMENT UPLOAD
+# =====================================
+
+st.header("📁 Upload Documents")
+
+files = st.file_uploader(
+
+    "Upload TXT, PDF or DOCX files",
+
+    type=["txt", "pdf", "docx"],
+
+    accept_multiple_files=True
+
+)
+
+# =====================================
+# 12. ANALYZE BUTTON
+# =====================================
+
+if st.button("🔍 Analyze Privacy Exposure"):
+
+    if not files:
+
+        st.warning("Upload at least one document.")
+
+    else:
+
+        with st.spinner("Analyzing documents..."):
+
+            results = analyze_documents(files)
+
+            if not results:
+
+                st.warning("No readable documents found.")
+
+            else:
+
+                connections = entity_linking(results)
+
+                score, level = calculate_risk(
+                    results,
+                    connections
+                )
+
+                st.session_state.results = results
+
+                st.session_state.connections = connections
+
+                st.session_state.score = score
+
+                st.session_state.level = level
+
+# =====================================
+# 13. SHOW RESULTS
+# =====================================
+
+if "results" in st.session_state:
+
+    results = st.session_state.results
+
+    connections = st.session_state.connections
+
+    score = st.session_state.score
+
+    level = st.session_state.level
+
+    st.divider()
+
+    st.header("📊 Privacy Analysis Dashboard")
+
+    total_pii = sum(
+        len(r["pii"]) for r in results
+    )
+
+    total_entities = sum(
+        len(r["entities"]) for r in results
+    )
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric("Documents", len(results))
+
+    c2.metric("PII Detected", total_pii)
+
+    c3.metric("AI Entities", total_entities)
+
+    # RISK
+
+    st.subheader("🚨 Privacy Risk Score")
+
+    st.progress(score / 100)
+
+    st.metric("Risk Score", f"{score}/100")
+
+    if level == "High":
+
+        st.error("High Privacy Risk")
+
+    elif level == "Medium":
+
+        st.warning("Medium Privacy Risk")
+
+    else:
+
+        st.success("Low Privacy Risk")
+
+    # PII TABLE
+
+    st.subheader("🔎 Personal Information")
+
+    pii_rows = []
+
+    for result in results:
+
+        for item in result["pii"]:
+
+            pii_rows.append({
+
+                "Document": result["document"],
+
+                "Type": item["type"],
+
+                "Information": mask_value(
+                    item["value"],
+                    item["type"]
+                )
+
+            })
+
+    st.dataframe(
+        pd.DataFrame(
+            pii_rows,
+            columns=["Document", "Type", "Information"]
+        ),
+        use_container_width=True
+    )
+
+    # NER TABLE
+
+    st.subheader("🧠 AI Entity Recognition")
+
+    ner_rows = []
+
+    for result in results:
+
+        for item in result["entities"]:
+
+            ner_rows.append({
+
+                "Document": result["document"],
+
+                "Entity": item["value"],
+
+                "Category": item["type"]
+
+            })
+
+    st.dataframe(
+        pd.DataFrame(
+            ner_rows,
+            columns=["Document", "Entity", "Category"]
+        ),
+        use_container_width=True
+    )
+
+    # ENTITY LINKING
+
+    st.subheader("🔗 Hidden Information Connections")
+
+    linked_rows = []
+
+    for key, documents in connections.items():
+
+        if len(documents) > 1:
+
+            linked_rows.append({
+
+                "Information": key[1],
+
+                "Category": key[0],
+
+                "Documents": ", ".join(documents)
+
+            })
+
+    if linked_rows:
+
+        st.dataframe(
+            pd.DataFrame(linked_rows),
+            use_container_width=True
+        )
+
+    else:
+
+        st.info("No repeated information detected.")
+
+    # GRAPH
+
+    st.subheader("🌐 Privacy Exposure Graph")
+
+    fig = create_graph(results)
+
+    if fig:
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+    # RECOMMENDATIONS
+
+    st.subheader("🛡️ Privacy Recommendations")
+
+    if total_pii > 0:
+
+        st.write(
+            "✅ Avoid publishing personal contact information."
+        )
+
+    if linked_rows:
+
+        st.write(
+            "✅ Review repeated information across documents."
+        )
+
+    if total_entities > 0:
+
+        st.write(
+            "✅ Check whether names, places and organizations "
+            "reveal your identity."
+        )
+
+    st.write(
+        "✅ Remove unnecessary personal information "
+        "before sharing documents."
+    )
+
+    # DOWNLOAD REPORT
+
+    st.subheader("📥 Download Report")
+
+    report = pd.DataFrame(
+        pii_rows,
+        columns=["Document", "Type", "Information"]
+    )
+
+    st.download_button(
+
+        "Download CSV Report",
+
+        report.to_csv(index=False).encode("utf-8"),
+
+        "DataGhost_Report.csv",
+
+        "text/csv"
+
+    )
+
+    st.caption(
+        "Educational prototype. Risk scores are heuristic "
+        "and do not represent certified security assessments. "
+        "All analysis is limited to uploaded documents."
+    )
+
+# =====================================
+# 14. FOOTER
+# =====================================
+
+st.divider()
+
+st.markdown(
+    """
+    <center>
+    <h3>🔐 DataGhost</h3>
+    AI Powered Digital Footprint Risk Analyzer
+    <br>
+    Built with Python | NLP | Machine Learning
+    </center>
+    """,
+    unsafe_allow_html=True
+)
